@@ -14,6 +14,7 @@
 #include "sound_engine.h"
 #include "synth_constants.h"
 #include "poly_values.h"
+#include "looper.h"
 
 #include <alsa/asoundlib.h>
 #include <sys/ioctl.h>
@@ -81,6 +82,35 @@ struct HostConfig {
     // every patch in the bank runs 2x, so 4-5 voices at 2x overruns the Pi 4
     // on the heavier patches (xruns = lag/crackle). 1x halves that cost.
     int chord_oversampling = 0;
+    // Voice balance in chord mode: 1 = each note's level follows its velocity
+    // relative to the loudest note of the chord (the patch's velocity_track is
+    // set to 1 while armed, restored after). The EWI sends a PLAY MEL melody
+    // first and the harmony under it softer, so the tune stands out; in PLAY
+    // ROOT every voice is equal and nothing changes. 0 = velocity ignored.
+    int chord_balance = 1;
+    // Chord legato: while armed, a chord change (the EWI's note-offs, then
+    // the next chord's note-ons) moves the sounding voices to the new notes
+    // instead of ending them and starting new ones - each glides from its own
+    // pitch with the patch's portamento, envelopes running on, like a mono
+    // legato line. A note-off waits up to chord_legato_ms for a note-on to
+    // take its voice over (the nearest one); unmatched, it is a note-off.
+    // Only with two or more voices sounding: an arpeggio still articulates.
+    int chord_legato = 1;
+    float chord_legato_ms = 20.0f;
+    // EWI looper (looper.h). The NuEVI, with PINKY KEY = LOP, sends loop_cc
+    // with a command value: 1 tap, 2 double-tap, 3 hold, 4 cancel. The loop
+    // records the synth's own output and plays it back under it.
+    // loop_cc = -1 disables the looper and frees its memory.
+    int loop_cc = 85;
+    float loop_max_seconds = 60.0f;  // memory: 2 ch x 4 B x rate x seconds (~23 MB at 60 s)
+    float loop_level_db = 0.0f;      // loop playback level
+    // Undo pool: every overdub layer keeps what it overwrote, one loop length
+    // each, so undo depth = loop_undo_seconds / loop length (at most 32; a
+    // 10 s loop gets 24). Memory ~23 MB per 60 s. Older layers stay in the loop.
+    float loop_undo_seconds = 240.0f;
+    // Loop volume from the EWI (pinky held + a plate), absolute: value 100 =
+    // 0 dB, 0.5 dB per step, 0 = silent. Back to 0 dB when the loop is cleared.
+    int loop_vol_cc = 84;
 
     void set(const char* key, const char* val) {
         auto f = [&](const char* k, float& dst) {
@@ -108,6 +138,14 @@ struct HostConfig {
         if (f("chord_trim_db", chord_trim_db)) return;
         if (ii("chord_glide", chord_glide)) return;
         if (ii("chord_oversampling", chord_oversampling)) return;
+        if (ii("chord_balance", chord_balance)) return;
+        if (ii("chord_legato", chord_legato)) return;
+        if (f("chord_legato_ms", chord_legato_ms)) return;
+        if (ii("loop_cc", loop_cc)) return;
+        if (f("loop_max_seconds", loop_max_seconds)) return;
+        if (f("loop_level_db", loop_level_db)) return;
+        if (f("loop_undo_seconds", loop_undo_seconds)) return;
+        if (ii("loop_vol_cc", loop_vol_cc)) return;
         if (!std::strcmp(key, "patch_dir")) { patch_dir = val; return; }
         if (!std::strcmp(key, "audio_device")) { audio_device = val; return; }
         if (!std::strcmp(key, "audio_prefer")) { audio_prefer = val; return; }
@@ -149,7 +187,11 @@ struct HostConfig {
         ci(log_midi, 0, 1); ci(oversampling, -1, 2);
         ci(chord_cc, -1, 127); ci(chord_polyphony, 1, 16);
         cf(chord_gain_exp, 0.0f, 1.0f, 0.5f); cf(chord_trim_db, -24.0f, 12.0f, 0.0f);
-        ci(chord_glide, 0, 1); ci(chord_oversampling, -1, 2);
+        ci(chord_glide, 0, 1); ci(chord_oversampling, -1, 2); ci(chord_balance, 0, 1); ci(chord_legato, 0, 1);
+        cf(chord_legato_ms, 1.0f, 100.0f, 20.0f);
+        ci(loop_cc, -1, 127); cf(loop_max_seconds, 2.0f, 300.0f, 60.0f);
+        cf(loop_level_db, -24.0f, 12.0f, 0.0f);
+        cf(loop_undo_seconds, 0.0f, 1200.0f, 240.0f); ci(loop_vol_cc, -1, 127);
     }
 };
 
@@ -210,6 +252,7 @@ static std::atomic<int> g_chordEvent{0};
 // and disarm), never in the audio callback.
 static std::atomic<int> g_chordOsWant{-1};       // 1 = chord override applied, 2 = removed; logged off the RT thread
 static std::atomic<int> g_chordSavedPoly{1};
+static std::atomic<int> g_loopState{-1};         // Looper::State after the last change, for logging off the RT thread
 
 struct PatchList {
     std::vector<std::string> paths;
@@ -369,6 +412,15 @@ static void loaderLoop(HostSynth& synth, const HostConfig& cfg, const PatchList&
                 std::fprintf(stderr, "chord: oversampling %dx\n",
                              1 << int(want >= 0 ? want : int(osPatch)));
                 osApplied = want;
+            }
+        }
+        {
+            static int loopLogged = -1;
+            const int ls = g_loopState.load(std::memory_order_acquire);
+            if (ls != loopLogged && ls >= 0) {
+                static const char* const names[] = {"empty", "recording", "playing", "overdubbing", "stopped"};
+                std::fprintf(stderr, "loop: %s\n", names[ls < 5 ? ls : 0]);
+                loopLogged = ls;
             }
         }
         switch (g_chordEvent.exchange(0, std::memory_order_acq_rel)) {
@@ -878,19 +930,26 @@ int run(const HostConfig& cfg, HostSynth& synth, SpscRing<1024>& ring) {
     }
     vital::Value* polyphonyCtl = nullptr;
     vital::Value* portaTimeCtl = nullptr;
+    vital::Value* velTrackCtl = nullptr;
     {
         auto& controls = synth.getControls();
         auto it = controls.find("polyphony");
         if (it != controls.end()) polyphonyCtl = it->second;
         it = controls.find("portamento_time");
         if (it != controls.end()) portaTimeCtl = it->second;
+        it = controls.find("velocity_track");
+        if (it != controls.end()) velTrackCtl = it->second;
     }
 
     // Chord mode state (see HostConfig::chord_cc). Only touched on this thread.
     bool chordOn = false;            // armed, as last reported by the EWI
     bool chordApplied = false;       // patch controls currently overridden
     int chordAppliedPatch = -1;      // patch the override was applied to
-    float savedPolyphony = 1.0f, savedPortaTime = -10.0f;
+    float savedPolyphony = 1.0f, savedPortaTime = -10.0f, savedVelTrack = 0.0f;
+    // chord_balance: the loudest velocity of the chord being played. Reset by
+    // the first note-on after every note was released, so it is the melody's
+    // velocity in PLAY MEL (the EWI sends it first).
+    int chordVelRef = 127;
     bool held[128] = {};
     int heldCount = 0;
     float chordGain = 1.0f;          // smoothed output scale
@@ -898,7 +957,51 @@ int run(const HostConfig& cfg, HostSynth& synth, SpscRing<1024>& ring) {
     // ~15 ms one-pole: chord notes arrive over ~4 ms on DIN, so the gain settles
     // during the attack instead of stepping, and never clicks.
     const float chordGainCoef = 1.0f - std::exp(-1.0f / (0.015f * float(rate)));
-    auto clearHeld = [&]() { std::fill(std::begin(held), std::end(held), false); heldCount = 0; };
+    // Each held note's level relative to its chord (chord_balance), and their
+    // energy: the chord's loudness in "equal voices" (a melody and three
+    // harmony notes at 0.6 are about 2), which the chord gain compensates.
+    float heldAmp[128] = {};
+    float heldEnergy = 0.0f;
+    float lastHeldF = 1.0f;          // chord size the gain was last set for
+    // chord_legato: note-offs waiting to be taken over by a note-on.
+    struct PendingOff { int note; double at; };
+    PendingOff pendOff[16];
+    int pendN = 0;
+    auto releaseHeld = [&](int note) {
+        if (note >= 0 && note < 128 && held[note]) {
+            held[note] = false;
+            --heldCount;
+            heldEnergy = heldCount ? std::max(0.0f, heldEnergy - heldAmp[note] * heldAmp[note]) : 0.0f;
+        }
+    };
+    auto flushPending = [&](double olderThan) { // real note-offs for the ones nobody took
+        int k = 0;
+        for (int i = 0; i < pendN; ++i) {
+            if (pendOff[i].at <= olderThan) {
+                eng->noteOff(pendOff[i].note, 0.0f, 0, 0);
+                releaseHeld(pendOff[i].note);
+            } else {
+                pendOff[k++] = pendOff[i];
+            }
+        }
+        pendN = k;
+    };
+    auto clearHeld = [&]() {
+        std::fill(std::begin(held), std::end(held), false);
+        heldCount = 0;
+        heldEnergy = 0.0f;
+    };
+
+    // Looper: all its memory is taken here, before the thread goes real-time.
+    static Looper looper;
+    if (cfg.loop_cc >= 0) {
+        if (looper.init(int(rate), cfg.loop_max_seconds, cfg.loop_level_db, cfg.loop_undo_seconds))
+            std::fprintf(stderr, "loop: ready on CC%d (volume CC%d), up to %.0f s, undo pool %.0f s\n", cfg.loop_cc,
+                         cfg.loop_vol_cc, cfg.loop_max_seconds, std::max(cfg.loop_max_seconds, cfg.loop_undo_seconds));
+        else
+            std::fprintf(stderr, "loop: not enough memory for %.0f s, looper off\n", cfg.loop_max_seconds);
+    }
+    int loopChanges = looper.changes();
 
     struct sched_param sp{};
     sp.sched_priority = 80;
@@ -938,16 +1041,52 @@ int run(const HostConfig& cfg, HostSynth& synth, SpscRing<1024>& ring) {
         MidiMsg m;
         while (ring.pop(m)) {
             switch (m.type) {
-            case MidiMsg::NoteOn:
-                eng->noteOn(m.a, float(m.b) * (1.0f / 127.0f), 0, 0);
-                if (m.a >= 0 && m.a < 128 && !held[m.a]) { held[m.a] = true; ++heldCount; }
+            case MidiMsg::NoteOn: {
+                float vel = float(m.b) * (1.0f / 127.0f);
+                if (chordOn && cfg.chord_balance) {
+                    // A new chord: nothing held except voices about to be taken over.
+                    if (heldCount - pendN <= 0 || int(m.b) > chordVelRef) chordVelRef = std::max(1, int(m.b));
+                    vel = float(m.b) / float(chordVelRef); // the loudest note of the chord at full level
+                }
+                int from = -1;
+                if (chordOn && cfg.chord_legato && pendN > 0 && heldCount >= 2) {
+                    int best = 0;
+                    for (int i = 1; i < pendN; ++i)
+                        if (std::abs(pendOff[i].note - int(m.a)) < std::abs(pendOff[best].note - int(m.a))) best = i;
+                    from = pendOff[best].note;
+                    pendOff[best] = pendOff[--pendN];
+                }
+                if (from >= 0) {
+                    eng->legatoMove(from, m.a, vel, 0, 0); // glide that voice over, no retrigger
+                    releaseHeld(from);
+                } else {
+                    eng->noteOn(m.a, vel, 0, 0);
+                }
+                if (m.a >= 0 && m.a < 128 && !held[m.a]) {
+                    held[m.a] = true;
+                    ++heldCount;
+                    heldAmp[m.a] = (chordOn && cfg.chord_balance) ? std::min(1.0f, vel) : 1.0f;
+                    heldEnergy += heldAmp[m.a] * heldAmp[m.a];
+                }
                 break;
-            case MidiMsg::NoteOff:
+            }
+            case MidiMsg::NoteOff: {
+                bool pending = false;
+                for (int i = 0; i < pendN; ++i) pending |= pendOff[i].note == int(m.a);
+                if (pending) break;
+                if (chordOn && cfg.chord_legato && m.a >= 0 && m.a < 128 && held[m.a] && pendN < 16) {
+                    pendOff[pendN++] = {int(m.a), timeSec}; // may be taken over by the next note-on
+                    break;
+                }
                 eng->noteOff(m.a, 0.0f, 0, 0);
-                if (m.a >= 0 && m.a < 128 && held[m.a]) { held[m.a] = false; --heldCount; }
+                releaseHeld(m.a);
                 break;
+            }
             case MidiMsg::CC:
                 if (int(m.a) == cfg.chord_cc && cfg.chord_cc >= 0) chordOn = m.b >= 64;
+                else if (int(m.a) == cfg.loop_cc && cfg.loop_cc >= 0) looper.command(m.b);
+                else if (int(m.a) == cfg.loop_vol_cc && cfg.loop_vol_cc >= 0)
+                    looper.setVolume(m.b == 0 ? 0.0f : std::pow(10.0f, float(int(m.b) - 100) * 0.025f));
                 else if (int(m.a) == cfg.breath_cc) breathTarget = float(m.b) * (1.0f / 127.0f);
                 else if (m.a == 1) {
                     // Vital feeds mod wheel through BOTH the per-channel engine
@@ -956,8 +1095,8 @@ int run(const HostConfig& cfg, HostSynth& synth, SpscRing<1024>& ring) {
                     eng->setModWheelAllChannels(v);
                     if (modWheelCtl) modWheelCtl->set(v);
                 } else if (m.a == 64) { if (m.b >= 64) eng->sustainOn(0); else eng->sustainOff(0, 0); }
-                else if (m.a == 120) { eng->allSoundsOff(); clearHeld(); }
-                else if (m.a == 123) { eng->allNotesOff(0, 0); clearHeld(); }
+                else if (m.a == 120) { eng->allSoundsOff(); clearHeld(); pendN = 0; }
+                else if (m.a == 123) { eng->allNotesOff(0, 0); clearHeld(); pendN = 0; }
                 break;
             case MidiMsg::PitchBend: {
                 const float v = float(m.a) * (1.0f / 8192.0f);
@@ -979,6 +1118,34 @@ int run(const HostConfig& cfg, HostSynth& synth, SpscRing<1024>& ring) {
             }
         }
 
+        looper.service();
+        if (looper.changes() != loopChanges) {
+            loopChanges = looper.changes();
+            g_loopState.store(int(looper.state()), std::memory_order_release);
+        }
+
+        // Limiter, dither and 16-bit conversion for one output frame.
+        auto emit = [&](int fi, float l, float r) {
+            // instant-attack peak limiter shared across channels
+            const float peak = std::max(std::fabs(l), std::fabs(r));
+            if (peak * limiterGain > limiterThresh) limiterGain = limiterThresh / peak;
+            else limiterGain += limiterRelease * (1.0f - limiterGain);
+            l *= limiterGain; r *= limiterGain;
+            dither = dither * 1664525u + 1013904223u;
+            const float r1 = float(dither >> 9) * (1.0f / 8388608.0f);
+            dither = dither * 1664525u + 1013904223u;
+            const float r2 = float(dither >> 9) * (1.0f / 8388608.0f);
+            const float tpdf = r1 - r2;
+            frames[size_t(fi)] = int16_t(std::lrintf(
+                clampv(l * 32767.0f + tpdf, -32768.0f, 32767.0f)));
+            frames[size_t(fi) + 1] = int16_t(std::lrintf(
+                clampv(r * 32767.0f + tpdf, -32768.0f, 32767.0f)));
+        };
+
+        // chord_legato: note-offs nobody took over within chord_legato_ms are
+        // note-offs after all (all at once when chord mode is off).
+        if (pendN) flushPending(chordOn && cfg.chord_legato ? timeSec - cfg.chord_legato_ms * 0.001 : 1e300);
+
         // Render the period in engine-sized chunks (kMaxBufferSize = 128).
         bool rendered = false;
         if (synth.getCriticalSection().tryEnter()) {
@@ -991,6 +1158,7 @@ int run(const HostConfig& cfg, HostSynth& synth, SpscRing<1024>& ring) {
                     if (loaded == chordAppliedPatch) {   // disarmed: give the patch its values back
                         if (polyphonyCtl) polyphonyCtl->set(savedPolyphony);
                         if (portaTimeCtl) portaTimeCtl->set(savedPortaTime);
+                        if (velTrackCtl && cfg.chord_balance) velTrackCtl->set(savedVelTrack);
                     }
                     chordApplied = false;
                     if (!chordOn) {
@@ -1001,6 +1169,8 @@ int run(const HostConfig& cfg, HostSynth& synth, SpscRing<1024>& ring) {
                 if (chordOn && !chordApplied) {
                     savedPolyphony = polyphonyCtl ? polyphonyCtl->value() : 1.0f;
                     savedPortaTime = portaTimeCtl ? portaTimeCtl->value() : -10.0f;
+                    savedVelTrack = velTrackCtl ? velTrackCtl->value() : 0.0f;
+                    if (velTrackCtl && cfg.chord_balance) velTrackCtl->set(1.0f);
                     if (polyphonyCtl && savedPolyphony < float(cfg.chord_polyphony))
                         polyphonyCtl->set(float(cfg.chord_polyphony));
                     if (portaTimeCtl && !cfg.chord_glide) portaTimeCtl->set(-10.0f);
@@ -1015,7 +1185,14 @@ int run(const HostConfig& cfg, HostSynth& synth, SpscRing<1024>& ring) {
             // patch has one, scaled by voice count around 4 so 5-note SOLO voicings
             // still come down a little; otherwise the flat held^-exp estimate.
             const float measuredChord = g_chordPatchGain.load(std::memory_order_acquire);
-            const float heldF = float(std::max(heldCount, 1));
+            // Loudness in equal voices: the note count when every voice is
+            // equal (PLAY ROOT), less when the harmony is softer (PLAY MEL).
+            // With nothing held - the moment between one chord's note-offs and
+            // the next one's note-ons, or release tails - keep the last
+            // chord's level: jumping to one voice's level there swells the
+            // releasing chord and thumps the next attack.
+            if (heldCount > 0) lastHeldF = std::max(heldEnergy, 1.0f);
+            const float heldF = lastHeldF;
             const float chordGainTarget = !chordOn ? 1.0f
                 : chordTrim * (measuredChord >= 0.0f
                                    ? measuredChord * std::pow(heldF * 0.25f, -cfg.chord_gain_exp)
@@ -1041,24 +1218,14 @@ int run(const HostConfig& cfg, HostSynth& synth, SpscRing<1024>& ring) {
                 const float* out = reinterpret_cast<const float*>(eng->output(0)->buffer);
                 for (int i = 0; i < chunk; ++i) {
                     chordGain += chordGainCoef * (chordGainTarget - chordGain);
-                    const float g = masterGain * patchGain * chordGain;
-                    float l = out[size_t(stride) * size_t(i)] * g;
-                    float r = out[size_t(stride) * size_t(i) + 1] * g;
-                    // instant-attack peak limiter shared across channels
-                    const float peak = std::max(std::fabs(l), std::fabs(r));
-                    if (peak * limiterGain > limiterThresh) limiterGain = limiterThresh / peak;
-                    else limiterGain += limiterRelease * (1.0f - limiterGain);
-                    l *= limiterGain; r *= limiterGain;
-                    dither = dither * 1664525u + 1013904223u;
-                    const float r1 = float(dither >> 9) * (1.0f / 8388608.0f);
-                    dither = dither * 1664525u + 1013904223u;
-                    const float r2 = float(dither >> 9) * (1.0f / 8388608.0f);
-                    const float tpdf = r1 - r2;
-                    const int fi = (done + i) * 2;
-                    frames[size_t(fi)] = int16_t(std::lrintf(
-                        clampv(l * 32767.0f + tpdf, -32768.0f, 32767.0f)));
-                    frames[size_t(fi) + 1] = int16_t(std::lrintf(
-                        clampv(r * 32767.0f + tpdf, -32768.0f, 32767.0f)));
+                    // Dry level: loudness-normalised, chord-compensated, before the
+                    // master gain - the level the looper records and plays back at.
+                    const float g = patchGain * chordGain;
+                    const float dl = out[size_t(stride) * size_t(i)] * g;
+                    const float dr = out[size_t(stride) * size_t(i) + 1] * g;
+                    float ll, lr;
+                    looper.process(dl, dr, ll, lr);
+                    emit((done + i) * 2, (dl + ll) * masterGain, (dr + lr) * masterGain);
                 }
                 timeSec += chunk * invRate;
                 done += chunk;
@@ -1067,7 +1234,13 @@ int run(const HostConfig& cfg, HostSynth& synth, SpscRing<1024>& ring) {
             rendered = true;
         }
         if (!rendered) {
-            std::fill(frames.begin(), frames.end(), int16_t(0));
+            // Synth busy (patch loading): silence from it, but the loop keeps
+            // time and keeps playing.
+            for (int i = 0; i < n; ++i) {
+                float ll, lr;
+                looper.process(0.0f, 0.0f, ll, lr);
+                emit(i * 2, ll * masterGain, lr * masterGain);
+            }
             timeSec += n * invRate;
         }
 
@@ -1714,6 +1887,85 @@ static int runBench(const HostConfig& cfg) {
     return 0;
 }
 
+// --bench-changes: chord CHANGES, the way the EWI plays them (all notes off,
+// then the next chord's notes on, every 250 ms), at chord-mode settings (1x),
+// for each polyphony in {5, 8, 10}: average CPU, worst 128-frame block (as a
+// share of its real-time budget), most voices alive, and the click - the
+// largest sample-to-sample jump within 15 ms after a change, against the
+// largest anywhere else (a ratio well above 1 is a click a steady chord
+// does not have).
+static int runBenchChanges(const HostConfig& cfg) {
+    const PatchList patches = scanPatches(cfg.patch_dir);
+    static HostSynth synth;
+    vital::SoundEngine* eng = synth.getEngine();
+    const int sr = 48000;
+    synth.pauseProcessing(true);
+    eng->setSampleRate(sr);
+    eng->updateAllModulationSwitches();
+    eng->setBpm(120.0f);
+    synth.pauseProcessing(false);
+    auto ctl = [&](const char* n) -> vital::Value* {
+        auto it = synth.getControls().find(n);
+        return it != synth.getControls().end() ? it->second : nullptr;
+    };
+    const int chunk = vital::kMaxBufferSize;
+    double t = 0.0;
+    static const int chords[4][4] = {{53, 57, 60, 64}, {55, 59, 62, 65}, {52, 55, 60, 64}, {53, 57, 60, 62}};
+    std::printf("%-28s %5s %7s %8s %7s %8s\n", "patch", "poly", "cpu%", "worst%", "voices", "click");
+    for (size_t pi = 0; pi < patches.paths.size(); ++pi) {
+        for (int poly : {5, 8, 10}) {
+            std::string error;
+            if (!synth.loadFromFile(juce::File(juce::String(patches.paths[pi])), error)) break;
+            if (vital::Value* o = ctl("oversampling")) o->set(0.0f);
+            eng->checkOversampling();
+            if (vital::Value* pc = ctl("polyphony")) pc->set(float(poly));
+            if (vital::Value* pt = ctl("portamento_time"); pt && !cfg.chord_glide) pt->set(-10.0f);
+            if (vital::Value* m = ctl("macro_control_1")) m->set(0.8f);
+            eng->setChannelAftertouch(0, 0.8f, 0);
+            auto block = [&]() {
+                synth.processModulationChanges();
+                eng->correctToTime(t);
+                eng->process(chunk);
+                t += chunk / double(sr);
+                return reinterpret_cast<const float*>(eng->output(0)->buffer);
+            };
+            for (int i = 0; i < 20; ++i) block();
+            const int changeFrames = sr / 4, total = 16; // 16 changes, 4 s
+            double busy = 0.0, worst = 0.0, jumpNear = 0.0, jumpFar = 0.0;
+            int maxVoices = 0;
+            float prevL = 0.0f;
+            for (int c = 0; c < total; ++c) {
+                if (c) for (int k = 0; k < 4; ++k) eng->noteOff(chords[(c - 1) % 4][k], 0.0f, 0, 0);
+                for (int k = 0; k < 4; ++k) eng->noteOn(chords[c % 4][k], 1.0f, 0, 0);
+                for (int f = 0; f < changeFrames; f += chunk) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    const float* out = block();
+                    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    busy += dt;
+                    worst = std::max(worst, dt / (double(chunk) / sr));
+                    maxVoices = std::max(maxVoices, eng->getNumActiveVoices());
+                    for (int i = 0; i < chunk; ++i) {
+                        const float l = out[i * vital::poly_float::kSize];
+                        const double j = std::fabs(double(l - prevL));
+                        prevL = l;
+                        if (c < 2) continue; // let the first releases start
+                        if (f + i < sr * 15 / 1000) jumpNear = std::max(jumpNear, j);
+                        else jumpFar = std::max(jumpFar, j);
+                    }
+                }
+            }
+            for (int k = 0; k < 4; ++k) eng->noteOff(chords[(total - 1) % 4][k], 0.0f, 0, 0);
+            eng->allSoundsOff();
+            for (int i = 0; i < 40; ++i) block();
+            std::printf("%-28s %5d %6.0f%% %7.0f%% %7d %8.2f\n", patches.names[pi].c_str(), poly,
+                        100.0 * busy / (total * double(changeFrames) / sr), 100.0 * worst, maxVoices,
+                        jumpFar > 1e-9 ? jumpNear / jumpFar : 0.0);
+            std::fflush(stdout);
+        }
+    }
+    return 0;
+}
+
 // ---------------------------------------------------------------------- main
 static void enableFlushToZero() {
 #if defined(__aarch64__)
@@ -1738,13 +1990,14 @@ int main(int argc, char** argv) {
         }
     bool normalizeMode = false;
     bool chordsOnlyMode = false;
-    bool benchMode = false;
+    bool benchMode = false, benchChanges = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--device") && i + 1 < argc) cfg.audio_device = argv[++i];
         else if (!std::strcmp(argv[i], "--patch-dir") && i + 1 < argc) cfg.patch_dir = argv[++i];
         else if (!std::strcmp(argv[i], "--normalize")) normalizeMode = true;
         else if (!std::strcmp(argv[i], "--normalize-chords")) normalizeMode = chordsOnlyMode = true;
         else if (!std::strcmp(argv[i], "--bench")) benchMode = true;
+        else if (!std::strcmp(argv[i], "--bench-changes")) benchChanges = true;
         else if (!std::strcmp(argv[i], "--config")) ++i;
         else if (!std::strcmp(argv[i], "--help") || !std::strcmp(argv[i], "-h")) {
             std::printf("vitalsynth [--config FILE] [--device DEV] [--patch-dir DIR] [--normalize] [--normalize-chords] [--bench]\n");
@@ -1756,6 +2009,7 @@ int main(int argc, char** argv) {
 
     if (normalizeMode) return runNormalize(cfg, chordsOnlyMode);
     if (benchMode) return runBench(cfg);
+    if (benchChanges) return runBenchChanges(cfg);
 
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
