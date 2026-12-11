@@ -3,17 +3,18 @@
 # so the bank can be ranked by ear in a single pass instead of noticing one loud
 # patch at a time.
 #
-#   patchaudition            all 28
+#   patchaudition            the whole bank
 #   patchaudition 1 8        patches 1..8
 #   patchaudition 1 8 3      ...held 3 s each
 #
 # Sends to the running synth, so what you hear is exactly what it plays,
 # normalization and trims included. Blowing the EWI meanwhile just mixes in.
 set -u
-FROM=${1:-1}; TO=${2:-28}; HOLD=${3:-2}
+DIR=/etc/vitalsynth.d
+LAST=$(ls "$DIR"/[0-9][0-9]-*.vital 2>/dev/null | sed 's|.*/\([0-9][0-9]\)-.*|\1|' | sort -n | tail -1)
+FROM=${1:-1}; TO=${2:-$((10#${LAST:-1}))}; HOLD=${3:-2}
 NOTE=${NOTE:-63}          # mid register
 BREATH=${BREATH:-95}      # steady mezzo-forte
-DIR=/etc/vitalsynth.d
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 
 CLIENT=$(aconnect -l | sed -n "s/^client \([0-9]*\): 'VitalSynth'.*/\1/p" | head -1)
