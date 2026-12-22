@@ -63,6 +63,13 @@ struct HostConfig {
     int periods = 2;
     float master_gain_db = 0.0f;
     float limiter_thresh = 0.95f;
+    // Keep-awake tone for speakers that go to standby on a quiet input. The
+    // 16-bit dither alone (about -90 dBFS) is below their signal-sense
+    // threshold, so this adds a sine outside the audible band. 20 Hz did not
+    // work (audible on the speaker, ignored by its detector), hence ultrasonic.
+    // keepalive_hz = 0 turns it off.
+    float keepalive_db = -40.0f;
+    float keepalive_hz = 20000.0f;
     int log_midi = 1;
     int oversampling = -1;           // -1 = keep patch value; 0/1/2 = 1x/2x/4x
     // EWI chord mode. The NuEVI sends chord_cc = 127 when chord mode is armed
@@ -130,6 +137,8 @@ struct HostConfig {
         if (ii("periods", periods)) return;
         if (f("master_gain_db", master_gain_db)) return;
         if (f("limiter_thresh", limiter_thresh)) return;
+        if (f("keepalive_db", keepalive_db)) return;
+        if (f("keepalive_hz", keepalive_hz)) return;
         if (ii("log_midi", log_midi)) return;
         if (ii("oversampling", oversampling)) return;
         if (ii("chord_cc", chord_cc)) return;
@@ -184,6 +193,8 @@ struct HostConfig {
         ci(sample_rate, 8000, 192000); ci(period_frames, 16, 4096); ci(periods, 2, 8);
         cf(master_gain_db, -60.0f, 24.0f, 0.0f);
         cf(limiter_thresh, 0.1f, 1.0f, 0.95f);
+        cf(keepalive_db, -120.0f, -20.0f, -40.0f);
+        cf(keepalive_hz, 0.0f, 24000.0f, 20000.0f);
         ci(log_midi, 0, 1); ci(oversampling, -1, 2);
         ci(chord_cc, -1, 127); ci(chord_polyphony, 1, 16);
         cf(chord_gain_exp, 0.0f, 1.0f, 0.5f); cf(chord_trim_db, -24.0f, 12.0f, 0.0f);
@@ -1018,6 +1029,15 @@ int run(const HostConfig& cfg, HostSynth& synth, SpscRing<1024>& ring) {
     const float limiterThresh = cfg.limiter_thresh;
     float limiterGain = 1.0f;
     const float limiterRelease = 1.0f - std::exp(-1.0f / (0.050f * float(rate)));
+    // Keep-awake sine ("magic circle" oscillator: two multiplies a sample and
+    // amplitude-stable forever). Added after the limiter so it never moves the
+    // limiter and the looper never records it.
+    // The sine output peaks at kaC(0) / cos(w/2), which is 1 at low frequencies
+    // but +11 dB at 20 kHz / 48 kHz, so the start value is scaled to compensate.
+    const float kaHalfW = 3.14159265f * std::min(cfg.keepalive_hz, 0.45f * float(rate)) / float(rate);
+    const float kaEps = 2.0f * std::sin(kaHalfW);
+    float kaS = 0.0f;
+    float kaC = cfg.keepalive_hz > 0.0f ? std::pow(10.0f, cfg.keepalive_db * 0.05f) * std::cos(kaHalfW) : 0.0f;
     float breathTarget = 0.0f, breathSm = 0.0f;
     // Exact one-pole coefficient per chunk. The old form used the Euler
     // linearisation coef = chunk / (tau * rate), whose error grows as tau
@@ -1131,6 +1151,8 @@ int run(const HostConfig& cfg, HostSynth& synth, SpscRing<1024>& ring) {
             if (peak * limiterGain > limiterThresh) limiterGain = limiterThresh / peak;
             else limiterGain += limiterRelease * (1.0f - limiterGain);
             l *= limiterGain; r *= limiterGain;
+            kaS += kaEps * kaC; kaC -= kaEps * kaS;
+            l += kaS; r += kaS;
             dither = dither * 1664525u + 1013904223u;
             const float r1 = float(dither >> 9) * (1.0f / 8388608.0f);
             dither = dither * 1664525u + 1013904223u;
