@@ -289,6 +289,10 @@ namespace vital {
     voice_handler_->noteOff(note, lift, sample, channel);
   }
 
+  void SoundEngine::legatoMove(int from_note, int to_note, mono_float velocity, int sample, int channel) {
+    voice_handler_->legatoMove(from_note, to_note, velocity, sample, channel);
+  }
+
   void SoundEngine::setModWheel(mono_float value, int channel) {
     voice_handler_->setModWheel(value, channel);
   }

@@ -64,6 +64,8 @@ namespace vital {
 
       void noteOn(int note, mono_float velocity, int sample, int channel) override;
       void noteOff(int note, mono_float lift, int sample, int channel) override;
+      // RaspiSynth chord legato (VoiceHandler::legatoMove).
+      void legatoMove(int from_note, int to_note, mono_float velocity, int sample, int channel);
       void setModWheel(mono_float value, int channel);
       void setModWheelAllChannels(mono_float value);
       void setPitchWheel(mono_float value, int channel);

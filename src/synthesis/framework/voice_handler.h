@@ -175,6 +175,11 @@ namespace vital {
         return slide_sample_ >= 0;
       }
 
+      // RaspiSynth chord legato: the voice was moved to a new note while held
+      // (VoiceHandler::legatoMove) - glide there, do not retrigger.
+      force_inline void setLegatoMove(bool move) { legato_move_ = move; }
+      force_inline bool legatoMove() const { return legato_move_; }
+
       force_inline void completeVoiceEvent() {
         event_sample_ = -1;
         if (key_state_ == kTriggering)
@@ -226,6 +231,7 @@ namespace vital {
       poly_mask voice_mask_;
       std::vector<Voice*> shared_voices_;
       int event_sample_;
+      bool legato_move_ = false;
       VoiceState state_;
       KeyState last_key_state_;
       KeyState key_state_;
@@ -297,6 +303,11 @@ namespace vital {
 
       virtual void noteOn(int note, mono_float velocity, int sample, int channel) override;
       virtual void noteOff(int note, mono_float velocity, int sample, int channel) override;
+      // RaspiSynth chord legato: move the held voice playing from_note to
+      // to_note without retriggering it - it glides there from its own pitch
+      // (with the patch's portamento), like a mono legato line. Falls back to
+      // note off + note on if no held voice plays from_note.
+      void legatoMove(int from_note, int to_note, mono_float velocity, int sample, int channel);
 
       void setAftertouch(int note, mono_float aftertouch, int sample, int channel);
       void setChannelAftertouch(int channel, mono_float aftertouch, int sample);

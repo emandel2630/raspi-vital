@@ -148,8 +148,10 @@ namespace vital {
           else if (voice->state().event == kVoiceOff)
             lift_.trigger(mask, voice->state().lift, offset);
 
-          if (!legato_ || voice->last_key_state() != Voice::kHeld || voice->state().event != kVoiceOn)
+          if ((!legato_ && !voice->legatoMove()) || voice->last_key_state() != Voice::kHeld ||
+              voice->state().event != kVoiceOn)
             retrigger_.trigger(mask, voice->state().event, offset);
+          voice->setLegatoMove(false);
 
           voice->completeVoiceEvent();
         }
@@ -679,6 +681,37 @@ namespace vital {
     voice->setSlide(slide_values_[channel]);
     active_voices_.push_back(voice);
 
+    sortVoicePriority();
+  }
+
+  void VoiceHandler::legatoMove(int from_note, int to_note, mono_float velocity, int sample, int channel) {
+    Voice* voice = nullptr;
+    for (Voice* v : active_voices_) {
+      if (v->state().midi_note == from_note && v->state().channel == channel && v->held()) {
+        voice = v;
+        break;
+      }
+    }
+    if (voice == nullptr) {
+      noteOff(from_note, 0.0f, sample, channel);
+      noteOn(to_note, velocity, sample, channel);
+      return;
+    }
+
+    mono_float tuned_note = to_note;
+    if (tuning_)
+      tuned_note = tuning_->convertMidiNote(to_note);
+    poly_float from_pitch = voice->state().tuned_note; // glide from where this voice is
+    last_played_note_ = tuned_note;
+
+    pressed_notes_.removeAll(combineNoteChannel(from_note, channel));
+    int note_value = combineNoteChannel(to_note, channel);
+    pressed_notes_.remove(note_value);
+    pressed_notes_.push_back(note_value);
+
+    total_notes_++;
+    voice->activate(to_note, tuned_note, velocity, from_pitch, pressed_notes_.size(), total_notes_, sample, channel);
+    voice->setLegatoMove(true);
     sortVoicePriority();
   }
 
