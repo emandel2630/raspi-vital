@@ -135,7 +135,7 @@ says a new syllable on every note.
 | 77 | `77-oboe` | Oboe | Oboe: a narrow, nasal double reed with a gentle vibrato that arrives late |
 | 78 | `78-bassoon` | Bassoon | Bassoon, an octave down: a dry, reedy buzz with a hollow chest |
 | 79 | `79-flute` | Flute | Concert flute: pure with a breath of air, chiff on the tongue, gentle vibrato |
-| 80 | `80-jazz-flute` | Jazz Flute | Breathy alto flute for jazz: half air, half tone, and it 'sings' into a growl when overblown |
+| 80 | `80-jazz-flute` | Jazz Flute | Breathy alto flute for jazz: more air than the concert flute, and it 'sings' into a growl when overblown |
 | 81 | `81-shakuhachi` | Shakuhachi | Shakuhachi: a breathy bamboo flute that bends up into each note, with a slow wide vibrato |
 | 82 | `82-chromatic-harmonica` | Chromatic Harmonica | Chromatic harmonica, Stevie Wonder and Toots style: sweet, clean, singing vibrato |
 
