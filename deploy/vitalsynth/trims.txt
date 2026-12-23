@@ -31,8 +31,7 @@
 # band-loudness model says these patches are already on target and raw RMS is
 # not a reliable perceptual metric for this bank. Peak headroom checked, all
 # land 7 dB or more below the limiter. Revert any of them with: vitaltrim NN none
-01-saw-lead -1
-02-black-market-bass 2.2
-03-phase-squares-dry 3.7
-04-5ths-saw-dry 3.0
-05-bloopin 2.5
+
+# 2026-12-23: every trim above retired. The meter now judges a note at its
+# loudest moment and at playing breath, and the whole bank is matched to patch 1
+# as it sounded with its -1 trim (that level is in .gains.baseline).

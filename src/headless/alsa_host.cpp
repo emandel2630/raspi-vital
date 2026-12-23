@@ -125,6 +125,13 @@ struct HostConfig {
     // 0 dB, 0.5 dB per step, 0 = silent. Back to 0 dB when the loop is cleared.
     int loop_vol_cc = 84;
 
+    // Patches with a delay: the mod wheel sets how much of it is heard, from
+    // delay_rest (or the patch's own mix if that is less) at the bottom to
+    // delay_full (or the patch's own if that is more) at the top. The wheel then
+    // does not also reach the patch (it would add vibrato). 0 = as in the patch.
+    int delay_wheel = 1;
+    float delay_rest = 0.03f, delay_full = 0.40f;   // Vital mix, 0..1
+
     void set(const char* key, const char* val) {
         auto f = [&](const char* k, float& dst) {
             if (!std::strcmp(key, k)) { dst = std::strtof(val, nullptr); return true; }
@@ -148,6 +155,9 @@ struct HostConfig {
         if (f("keepalive_hz", keepalive_hz)) return;
         if (ii("log_midi", log_midi)) return;
         if (ii("oversampling", oversampling)) return;
+        if (ii("delay_wheel", delay_wheel)) return;
+        if (f("delay_rest", delay_rest)) return;
+        if (f("delay_full", delay_full)) return;
         if (ii("chord_cc", chord_cc)) return;
         if (ii("chord_polyphony", chord_polyphony)) return;
         if (f("chord_gain_exp", chord_gain_exp)) return;
@@ -204,6 +214,8 @@ struct HostConfig {
         cf(keepalive_db, -120.0f, -20.0f, -40.0f);
         cf(keepalive_hz, 0.0f, 24000.0f, 20000.0f);
         ci(log_midi, 0, 1); ci(oversampling, -1, 2);
+        ci(delay_wheel, 0, 1);
+        cf(delay_rest, 0.0f, 1.0f, 0.03f); cf(delay_full, 0.0f, 1.0f, 0.40f);
         ci(chord_cc, -1, 127); ci(chord_polyphony, 1, 16);
         cf(chord_gain_exp, 0.0f, 1.0f, 0.5f); cf(chord_trim_db, -24.0f, 12.0f, 0.0f);
         ci(chord_glide, 0, 1); ci(chord_oversampling, -1, 2); ci(chord_balance, 0, 1); ci(chord_legato, 0, 1);
@@ -470,6 +482,23 @@ static PatchList scanPatches(const std::string& dir) {
     return out;
 }
 
+// Delay mix of the loaded patch at the bottom and top of the wheel; rest < 0
+// means the wheel is the patch's own.
+static std::atomic<float> g_delayRest{-1.0f}, g_delayFull{0.0f};
+
+// Call right after loading a patch: turns its delay down to the resting mix and
+// returns the wheel range, or {-1, 0} when the patch has no audible delay.
+static std::array<float, 2> takeOverDelay(HostSynth& synth, const HostConfig& cfg) {
+    auto& controls = synth.getControls();
+    const auto on = controls.find("delay_on"), wet = controls.find("delay_dry_wet");
+    if (!cfg.delay_wheel || on == controls.end() || wet == controls.end()
+        || on->second->value() < 0.5f || wet->second->value() <= 0.0f) return {-1.0f, 0.0f};
+    const float own = float(wet->second->value());
+    const float rest = std::min(own, cfg.delay_rest);
+    wet->second->set(rest);
+    return {rest, std::max(own, cfg.delay_full)};
+}
+
 // Loader thread: applies patch changes off the RT path. loadFromFile()
 // internally takes the synth CriticalSection (pauseProcessing), which the
 // audio thread only tryEnter()s — so audio falls back to silence, never blocks.
@@ -502,6 +531,9 @@ static void loaderLoop(HostSynth& synth, const HostConfig& cfg, const PatchList&
                 if (it != controls.end()) it->second->set(vital::mono_float(cfg.oversampling));
             }
             synth.getEngine()->checkOversampling();
+            const auto delay = takeOverDelay(synth, cfg);
+            g_delayFull.store(delay[1], std::memory_order_release);
+            g_delayRest.store(delay[0], std::memory_order_release);
             synth.pauseProcessing(false);
             osApplied = -1;   // fresh patch: its own oversampling is in effect again
             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -516,9 +548,10 @@ static void loaderLoop(HostSynth& synth, const HostConfig& cfg, const PatchList&
             char chordInfo[48] = "";
             if (chordG >= 0.0f)
                 std::snprintf(chordInfo, sizeof chordInfo, ", chord %+.1f dB", 20.0f * std::log10(std::max(chordG, 1e-6f)));
-            std::fprintf(stderr, "patch %d/%zu: %s (%lld ms, norm %+.1f dB%s)\n", want + 1,
+            std::fprintf(stderr, "patch %d/%zu: %s (%lld ms, norm %+.1f dB%s%s)\n", want + 1,
                          patches.names.size(), patches.names[size_t(want)].c_str(),
-                         (long long)ms, 20.0f * std::log10(gain), chordInfo);
+                         (long long)ms, 20.0f * std::log10(gain), chordInfo,
+                         delay[0] >= 0.0f ? ", delay on mod wheel" : "");
         }
         // Chord-mode oversampling. Only after the patch the audio thread armed
         // chord mode on is actually loaded, so a load never undoes it unseen.
@@ -1039,6 +1072,8 @@ int run(const HostConfig& cfg, HostSynth& synth, SpscRing<1024>& ring) {
 
     vital::Value* macro1 = nullptr;
     vital::Value* modWheelCtl = nullptr;
+    vital::Value* delayWetCtl = nullptr;
+    float wheel = 0.0f, wheelSm = 0.0f, wheelSent = -1.0f;
     vital::Value* pitchWheelCtl = nullptr;
     {
         auto& controls = synth.getControls();
@@ -1046,6 +1081,8 @@ int run(const HostConfig& cfg, HostSynth& synth, SpscRing<1024>& ring) {
         if (it != controls.end()) macro1 = it->second;
         it = controls.find("mod_wheel");
         if (it != controls.end()) modWheelCtl = it->second;
+        it = controls.find("delay_dry_wet");
+        if (it != controls.end()) delayWetCtl = it->second;
         it = controls.find("pitch_wheel");
         if (it != controls.end()) pitchWheelCtl = it->second;
     }
@@ -1231,13 +1268,8 @@ int run(const HostConfig& cfg, HostSynth& synth, SpscRing<1024>& ring) {
                 else if (int(m.a) == cfg.loop_vol_cc && cfg.loop_vol_cc >= 0)
                     looper.setVolume(m.b == 0 ? 0.0f : std::pow(10.0f, float(int(m.b) - 100) * 0.025f));
                 else if (int(m.a) == cfg.breath_cc) breathTarget = float(m.b) * (1.0f / 127.0f);
-                else if (m.a == 1) {
-                    // Vital feeds mod wheel through BOTH the per-channel engine
-                    // call and the "mod_wheel" control (the mod-matrix source).
-                    const float v = float(m.b) * (1.0f / 127.0f);
-                    eng->setModWheelAllChannels(v);
-                    if (modWheelCtl) modWheelCtl->set(v);
-                } else if (m.a == 64) { if (m.b >= 64) eng->sustainOn(0); else eng->sustainOff(0, 0); }
+                else if (m.a == 1) wheel = float(m.b) * (1.0f / 127.0f);   // applied below
+                else if (m.a == 64) { if (m.b >= 64) eng->sustainOn(0); else eng->sustainOff(0, 0); }
                 else if (m.a == 120) { eng->allSoundsOff(); clearHeld(); pendN = 0; }
                 else if (m.a == 123) { eng->allNotesOff(0, 0); clearHeld(); pendN = 0; }
                 break;
@@ -1342,6 +1374,21 @@ int run(const HostConfig& cfg, HostSynth& synth, SpscRing<1024>& ring) {
                 : chordTrim * (measuredChord >= 0.0f
                                    ? measuredChord * std::pow(heldF * 0.25f, -cfg.chord_gain_exp)
                                    : std::pow(heldF, -cfg.chord_gain_exp));
+            // Mod wheel: the delay on patches that have one, else the patch's own.
+            {
+                const float rest = g_delayRest.load(std::memory_order_acquire);
+                const float own = rest >= 0.0f ? 0.0f : wheel;
+                if (own != wheelSent) {
+                    // Vital feeds mod wheel through BOTH the per-channel engine
+                    // call and the "mod_wheel" control (the mod-matrix source).
+                    eng->setModWheelAllChannels(own);
+                    if (modWheelCtl) modWheelCtl->set(own);
+                    wheelSent = own;
+                }
+                wheelSm += (wheel - wheelSm) * std::min(1.0f, float(n) / (0.02f * float(rate)));
+                if (rest >= 0.0f && delayWetCtl)
+                    delayWetCtl->set(rest + (g_delayFull.load(std::memory_order_acquire) - rest) * wheelSm);
+            }
             synth.processModulationChanges();
             const float patchGain = g_patchGain.load(std::memory_order_acquire);
             // Low-note boost follows the sounding note (single notes only: chord
@@ -1441,12 +1488,12 @@ int run(const HostConfig& cfg, HostSynth& synth, SpscRing<1024>& ring) {
 // many bands is far louder than the same energy in one. Measured over this
 // patch bank, K-weighted energy ranked patches against perceived (ISO 532-1
 // Zwicker) loudness at rho=0.26 and left a 21.6 dB spread in apparent volume
-// after "normalization". Splitting the same K-weighted signal into 6 octave
-// bands, spreading each band into its neighbours, and summing E^0.20 — the
-// compressive band-summation that underlies every loudness model — tracks the
-// Zwicker solution at rho=0.98 with 0.61 dB residual. The exponent, band edges,
-// spreading slope and note grid were fit against Zwicker loudness over 1232
-// offline renders and cross-validated leave-one-out (held-out std 0.79 dB).
+// after "normalization". Splitting the same K-weighted signal into the ear's 24
+// critical (Bark) bands, spreading each into its neighbours and summing E^0.30
+// is what every loudness model does. The exponent, spreading and time window
+// were fit against time-varying Zwicker loudness of all 128 patches as played
+// (2026-12-23): 0.46 dB residual, 1.8 dB worst. The earlier 6-band version read
+// 01-saw-lead 0.9 dB off, and averaging the held note made plucks 5-8 dB hot.
 struct Biquad {
     double b0, b1, b2, a1, a2, z1 = 0.0, z2 = 0.0;
     inline double process(double x) {
@@ -1470,10 +1517,13 @@ namespace loudness {
 constexpr int kFftOrder = 13;                       // 8192-point analysis
 constexpr int kFftSize = 1 << kFftOrder;
 constexpr int kHop = kFftSize / 2;                  // 50% overlap (Welch)
-constexpr double kExponent = 0.20;                  // band-summation compression
-// 6 octave-ish band edges in Hz; the top band deliberately runs to Nyquist.
-constexpr double kBandEdges[7] = {0.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 24000.0};
-constexpr int kBandCount = 6;
+constexpr double kExponent = 0.30;                  // band-summation compression
+constexpr int kWindows = 4;                         // loudest moment: ~0.4 s of overlapping windows
+// Bark band edges in Hz; the top band runs to Nyquist.
+constexpr int kBandCount = 24;
+constexpr double kBandEdges[kBandCount + 1] = {
+    0, 100, 200, 300, 400, 510, 630, 770, 920, 1080, 1270, 1480, 1720, 2000,
+    2320, 2700, 3150, 3700, 4400, 5300, 6400, 7700, 9500, 12000, 24000};
 // What the ear loses at low frequencies beyond the K-weighting's gentle
 // high-pass, in dB: roughly the 80-phon equal-loudness contour minus K, kept on
 // the conservative side. Used only for the low-note boost: the K-weighted model
@@ -1489,16 +1539,17 @@ inline double earLowLossDb(double hz) {
 // Excitation spreads across neighbouring auditory filters, so a pure tone is
 // not confined to one band the way a rectangular split implies. Without this,
 // the model treated a sine as maximally narrowband and over-boosted it by 6.5 dB
-// (24-theremin-whistle). 20 dB per band, symmetric; leave-one-out picked this
-// configuration in 25 of 26 folds and it halves held-out error (1.55 -> 0.79 dB
-// std, worst case 6.8 -> 2.5 dB).
-constexpr double kSpreadDbPerBand = 20.0;
+// (24-theremin-whistle).
+constexpr double kSpreadDbPerBand = 7.5;
 // Playing grid: 5 registers spanning the EWI's usable range (D#2..D#6 in
 // concert terms) x 4 breath positions, weighted toward where playing happens.
 constexpr int kNotes[5] = {39, 51, 63, 75, 87};
 constexpr float kNoteWeights[5] = {0.7f, 1.0f, 1.0f, 1.0f, 0.6f};
 constexpr float kBreaths[4] = {0.30f, 0.55f, 0.80f, 1.00f};
-constexpr float kBreathWeights[4] = {0.6f, 1.0f, 1.0f, 0.8f};
+// Level is judged where playing happens, at medium to full breath. Counting soft
+// breath made patches that barely react to it look loud and left them 4-5 dB
+// quiet once played normally.
+constexpr float kBreathWeights[4] = {0.0f, 0.5f, 1.0f, 1.0f};
 constexpr float kSettleSec = 0.4f;                  // skipped: attack + filter settle
 constexpr float kMeasureSec = 1.2f;                 // measured sustain window
 // Plucked patches start every note at a random phase, so one attack's peak is
@@ -1561,9 +1612,10 @@ public:
     }
     void reset() {
         pending_.clear();
-        bands_.assign(loudness::kBandCount, 0.0);
-        earBands_.assign(loudness::kBandCount, 0.0);
-        frames_ = 0;
+        recent_.assign(loudness::kWindows, std::vector<double>(loudness::kBandCount, 0.0));   // silence
+        earRecent_ = recent_;                                                                   // before the note
+        next_ = 0;
+        loudest_ = earLoudest_ = -200.0;
     }
     void push(double sample) {
         pending_.push_back(sample);
@@ -1573,12 +1625,13 @@ public:
         }
     }
     // dB loudness of what was pushed; NaN-safe floor for silence.
-    double loudnessDb() const { return loudnessOf(bands_); }
-    double earLoudnessDb() const { return loudnessOf(earBands_); }   // with earLowLossDb applied
+    // The loudest moment, not the average: a plucked note is as loud as its
+    // attack, and averaging its fading tail turned such patches up 10 dB too far.
+    double loudnessDb() const { return loudest_; }
+    double earLoudnessDb() const { return earLoudest_; }             // with earLowLossDb applied
 
 private:
     double loudnessOf(const std::vector<double>& bands) const {
-        if (frames_ == 0) return -200.0;
         double sum = 0.0;
         for (int b = 0; b < loudness::kBandCount; ++b) {
             // Spread each band's energy into its neighbours before the
@@ -1586,7 +1639,7 @@ private:
             // excited a single auditory filter.
             double excitation = 0.0;
             for (int j = 0; j < loudness::kBandCount; ++j)
-                excitation += (bands[size_t(j)] / double(frames_))
+                excitation += bands[size_t(j)]
                               * std::pow(10.0, -std::abs(b - j)
                                                    * loudness::kSpreadDbPerBand / 10.0);
             sum += std::pow(std::max(excitation, 1e-20), loudness::kExponent);
@@ -1605,6 +1658,7 @@ private:
         const double norm = 1.0 / (windowPower_ * double(loudness::kFftSize)
                                    * double(loudness::kFftSize));
         const double binHz = 48000.0 / double(loudness::kFftSize);
+        std::vector<double> bands(loudness::kBandCount, 0.0), earBands(loudness::kBandCount, 0.0);
         for (int bin = 0; bin <= loudness::kFftSize / 2; ++bin) {
             const double mag = double(buf[size_t(bin)]);
             double power = mag * mag * norm;
@@ -1612,20 +1666,33 @@ private:
             const double hz = bin * binHz;
             for (int b = 0; b < loudness::kBandCount; ++b) {
                 if (hz >= loudness::kBandEdges[b] && hz < loudness::kBandEdges[b + 1]) {
-                    bands_[size_t(b)] += power;
-                    earBands_[size_t(b)] += power * earWeight_[size_t(bin)];
+                    bands[size_t(b)] += power;
+                    earBands[size_t(b)] += power * earWeight_[size_t(bin)];
                     break;
                 }
             }
         }
-        ++frames_;
+        recent_[size_t(next_)] = bands;
+        earRecent_[size_t(next_)] = earBands;
+        next_ = (next_ + 1) % loudness::kWindows;
+        for (int b = 0; b < loudness::kBandCount; ++b) {
+            bands[size_t(b)] = earBands[size_t(b)] = 0.0;
+            for (int w = 0; w < loudness::kWindows; ++w) {
+                bands[size_t(b)] += recent_[size_t(w)][size_t(b)] / loudness::kWindows;
+                earBands[size_t(b)] += earRecent_[size_t(w)][size_t(b)] / loudness::kWindows;
+            }
+        }
+        loudest_ = std::max(loudest_, loudnessOf(bands));
+        earLoudest_ = std::max(earLoudest_, loudnessOf(earBands));
     }
     juce::dsp::FFT fft_;
     std::vector<double> window_;
     double windowPower_ = 1.0;
     std::vector<double> pending_;
-    std::vector<double> bands_, earBands_, earWeight_;
-    int frames_ = 0;
+    std::vector<std::vector<double>> recent_, earRecent_;     // last kWindows windows
+    std::vector<double> earWeight_;
+    int next_ = 0;
+    double loudest_ = -200.0, earLoudest_ = -200.0;
 };
 
 struct PatchMeasurement {
@@ -1648,7 +1715,7 @@ struct PatchMeasurement {
 
 // Bump when anything that changes a measurement changes (grid, model, timing):
 // stored measurements of another version are ignored and rendered again.
-constexpr int kMeasureVersion = 1;
+constexpr int kMeasureVersion = 2;
 
 // FNV-1a of the file's bytes, "" if unreadable.
 static std::string patchContentKey(const std::string& path) {
@@ -1760,7 +1827,10 @@ static LevelBaseline readBaseline(const std::string& path) {
 // (chord levels are then computed against the patch gains already in effect).
 // checkLow: write nothing; play kLowNotes with the gains now in the patch
 // directory and the LowShaper applied, and print how loud they come out.
-static int runNormalize(const HostConfig& cfg, bool chordsOnly, bool checkLow = false) {
+// dumpDir: with checkLow, also write each patch's grid as raw audio (5 notes x 4
+// breath levels, 1.6 s each) for checking with other loudness meters.
+static int runNormalize(const HostConfig& cfg, bool chordsOnly, bool checkLow = false,
+                        const std::string& dumpDir = "") {
     using namespace loudness;
     const PatchList patches = scanPatches(cfg.patch_dir);
     if (patches.paths.empty()) {
@@ -1815,10 +1885,11 @@ static int runNormalize(const HostConfig& cfg, bool chordsOnly, bool checkLow = 
 
     // Renders `sec` of audio. `measure` feeds the band meters and the sustain
     // peak; `trackPeak` accumulates the true peak. They differ because the note
-    // attack must count toward the true peak but must NOT be measured as
-    // loudness, while the post-allSoundsOff flush is neither — allSoundsOff
+    // attack must count toward the true peak and the loudest moment but not as
+    // sustained level, while the post-allSoundsOff flush is neither — allSoundsOff
     // hard-resets the voices, and that kill transient is an artifact of the
     // measurement rig that would otherwise inflate peaks by up to 4.4 dB.
+    FILE* dump = nullptr;                    // --dump: grid audio, stereo float 48 kHz
     auto renderSec = [&](float sec, bool measure, bool trackPeak) {
         const int total = int(sec * float(sr));
         for (int done = 0; done < total; done += chunk) {
@@ -1838,11 +1909,16 @@ static int runNormalize(const HostConfig& cfg, bool chordsOnly, bool checkLow = 
                     peakAbs = std::max(peakAbs, mag);
                     if (measure) peakSustain = std::max(peakSustain, mag);
                 }
-                if (measure) {
+                if (measure || trackPeak) {              // loudness from the attack on
                     const double kl = hpL.process(shelfL.process(rawL));
                     const double kr = hpR.process(shelfR.process(rawR));
                     meterL.push(kl);
                     meterR.push(kr);
+                    if (dump) {
+                        const float lr[2] = {outL, outR};
+                        std::fwrite(lr, sizeof lr, 1, dump);
+                    }
+                    if (!measure) continue;
                     sumSqK += 0.5 * (kl * kl + kr * kr);
                     ++countK;
                 }
@@ -1878,6 +1954,7 @@ static int runNormalize(const HostConfig& cfg, bool chordsOnly, bool checkLow = 
             if (it != synth.getControls().end()) it->second->set(vital::mono_float(cfg.oversampling));
             eng->checkOversampling();
         }
+        takeOverDelay(synth, cfg);                       // as played: wheel at rest
         peakAbs = 0.0;
         peakSustain = 0.0;
         double worstDip = 0.0;
@@ -1904,7 +1981,10 @@ static int runNormalize(const HostConfig& cfg, bool chordsOnly, bool checkLow = 
             std::vector<double> earDb;
             const double toDb = 1e-6;
             double patchPeakAbs = 0.0, patchPeakSustain = 0.0;
+            if (!dumpDir.empty()) dump = std::fopen((dumpDir + "/" + patches.names[i] + ".f32").c_str(), "wb");
+            FILE* const dumpFile = dump;
             for (int ni = 0; ni < 5; ++ni) {
+                dump = dumpFile;
                 if (checkLow) {
                     checkGain = patches.gains[i];
                     checkBoost = std::pow(10.0f, 0.05f * cfg.low_note_boost
@@ -1938,6 +2018,7 @@ static int runNormalize(const HostConfig& cfg, bool chordsOnly, bool checkLow = 
                         0.5 * (std::pow(10.0, meterL.earLoudnessDb() / 10.0)
                                + std::pow(10.0, meterR.earLoudnessDb() / 10.0))));
                 }
+                dump = nullptr;                          // the repeats below are for peaks only
                 const size_t row = size_t(ni) * 4;
                 const float loudestBreath = kBreaths[std::max_element(condDb.begin() + row, condDb.begin() + row + 4)
                                                      - (condDb.begin() + row)];
@@ -1960,6 +2041,7 @@ static int runNormalize(const HostConfig& cfg, bool chordsOnly, bool checkLow = 
                 patchPeakAbs = std::max(patchPeakAbs, peakAbs);
                 patchPeakSustain = std::max(patchPeakSustain, peakSustain);
             }
+            if (dumpFile) std::fclose(dumpFile);
             peakAbs = patchPeakAbs;
             peakSustain = patchPeakSustain;
             // Aggregate only over cells that are audible relative to the patch
@@ -2491,6 +2573,7 @@ int main(int argc, char** argv) {
         }
     bool normalizeMode = false;
     bool chordsOnlyMode = false;
+    std::string dumpDir;
     bool benchMode = false, benchChanges = false, checkLowMode = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--device") && i + 1 < argc) cfg.audio_device = argv[++i];
@@ -2499,17 +2582,18 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--normalize-chords")) normalizeMode = chordsOnlyMode = true;
         else if (!std::strcmp(argv[i], "--bench")) benchMode = true;
         else if (!std::strcmp(argv[i], "--check-low")) checkLowMode = true;
+        else if (!std::strcmp(argv[i], "--dump") && i + 1 < argc) dumpDir = argv[++i];
         else if (!std::strcmp(argv[i], "--bench-changes")) benchChanges = true;
         else if (!std::strcmp(argv[i], "--config")) ++i;
         else if (!std::strcmp(argv[i], "--help") || !std::strcmp(argv[i], "-h")) {
-            std::printf("vitalsynth [--config FILE] [--device DEV] [--patch-dir DIR] [--normalize] [--normalize-chords] [--check-low] [--bench]\n");
+            std::printf("vitalsynth [--config FILE] [--device DEV] [--patch-dir DIR] [--normalize] [--normalize-chords] [--check-low [--dump DIR]] [--bench]\n");
             return 0;
         }
     }
     cfg.sanitize();
     enableFlushToZero();
 
-    if (checkLowMode) return runNormalize(cfg, false, true);
+    if (checkLowMode) return runNormalize(cfg, false, true, dumpDir);
     if (normalizeMode) return runNormalize(cfg, chordsOnlyMode);
     if (benchMode) return runBench(cfg);
     if (benchChanges) return runBenchChanges(cfg);
