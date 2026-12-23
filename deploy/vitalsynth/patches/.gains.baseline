@@ -1,0 +1,4 @@
+# Levels every patch is matched to. Delete this file to choose new ones from the bank.
+target -0.0800
+low_ref 1.1248
+settings os-1,poly5,glide1,chordos0

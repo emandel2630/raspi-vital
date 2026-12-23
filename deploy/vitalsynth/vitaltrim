@@ -6,9 +6,8 @@
 #   vitaltrim 01-saw-lead -4
 #   vitaltrim 01 none      remove the trim
 #
-# Editing trims.txt on the share also works, but patchwatch then re-measures the
-# whole bank (~7 min) before reloading. Trims never affect the measurements in
-# .gains, so this skips straight to the reload.
+# Editing trims.txt on the share also works; patchwatch then reloads after a few
+# seconds. This skips its wait.
 set -u
 DIR=/etc/vitalsynth.d
 TRIMS=$DIR/trims.txt
@@ -51,7 +50,7 @@ if [ "$val" != "none" ]; then
     echo "$name $val" >> "$tmp"
 fi
 
-# patchwatch would otherwise re-measure the whole bank for a taste change.
+# keep patchwatch from restarting the synth a second time for the same change
 sudo systemctl stop patchwatch 2>/dev/null
 cp "$TRIMS" "$TRIMS.bak" 2>/dev/null || true
 cat "$tmp" > "$TRIMS"; rm -f "$tmp"

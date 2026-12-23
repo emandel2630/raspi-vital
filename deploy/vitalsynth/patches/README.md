@@ -25,7 +25,9 @@ same renaming).
    numbers once the bank passes 99.
 2. Make the patch share (`/etc/vitalsynth.d`) hold exactly the `*.vital` files
    of this folder, replacing what is there (keep a copy first).
-3. Let `patchwatch` re-measure the bank (`vitalsynth --normalize`).
+3. Copy `.gains.measured` and `.gains.baseline` along with them. `patchwatch`
+   then measures only patches it has not seen before and matches them to the
+   fixed baseline, so adding one never changes the others.
 4. `vitalsynth --bench` to confirm every patch fits the CPU budget, then
    `patchaudition` to hear them in order and `vitaltrim <slot> <dB>` for
    anything that still jumps out.

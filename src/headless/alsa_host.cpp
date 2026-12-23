@@ -20,6 +20,7 @@
 #include <alsa/asoundlib.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <pthread.h>
 #include <sched.h>
 #include <unistd.h>
@@ -36,6 +37,7 @@
 #include <cctype>
 #include <array>
 #include <climits>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1426,6 +1428,13 @@ int run(const HostConfig& cfg, HostSynth& synth, SpscRing<1024>& ring) {
 // gain corrections to <patch_dir>/.gains. Runs as a separate process; no audio
 // device.
 //
+// Only new or edited patches are rendered. Every measurement is kept in
+// .gains.measured, keyed by the patch file's CONTENT (so renaming or
+// renumbering costs nothing), and gains are worked out against the fixed levels
+// in .gains.baseline rather than against whatever else is in the bank. Adding a
+// patch therefore never moves the others. Delete .gains.measured to render
+// everything again; delete .gains.baseline to choose new levels from the bank.
+//
 // WHY THIS IS NOT PLAIN BS.1770. A single K-weighted energy integral says a
 // sine and a dense saw at the same energy are equally loud. Ears disagree by
 // up to 15 dB, because loudness sums across critical bands: energy spread over
@@ -1492,6 +1501,12 @@ constexpr float kBreaths[4] = {0.30f, 0.55f, 0.80f, 1.00f};
 constexpr float kBreathWeights[4] = {0.6f, 1.0f, 1.0f, 0.8f};
 constexpr float kSettleSec = 0.4f;                  // skipped: attack + filter settle
 constexpr float kMeasureSec = 1.2f;                 // measured sustain window
+// Plucked patches start every note at a random phase, so one attack's peak is
+// luck: it varied by up to 4 dB between runs and set the gain of every patch
+// short of headroom. Strike each note this often and take a high but typical
+// one; the rare taller attack is a few ms of limiting.
+constexpr int kAttackRepeats = 8;
+constexpr double kAttackPercentile = 0.75;
 // Headroom is budgeted against two separate ceilings, because the live limiter
 // (0.95, instant attack, 50 ms release) treats sustained and transient level
 // very differently. Sustained content above the threshold means CONTINUOUS gain
@@ -1628,7 +1643,118 @@ struct PatchMeasurement {
     double noteEarDb[5] = {-200.0, -200.0, -200.0, -200.0, -200.0};
     double noteSustainPeakDbfs[5] = {}, noteAbsPeakDbfs[5] = {};
     double chordEnergyAdjustDb = 0.0; // single-note minus chord K-weighted energy, same patch
+    bool chordTried = false;         // the chord grid was run (chordMeasured: and was audible)
 };
+
+// Bump when anything that changes a measurement changes (grid, model, timing):
+// stored measurements of another version are ignored and rendered again.
+constexpr int kMeasureVersion = 1;
+
+// FNV-1a of the file's bytes, "" if unreadable.
+static std::string patchContentKey(const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return "";
+    uint64_t h = 1469598103934665603ull, size = 0;
+    unsigned char buf[65536];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) {
+        for (size_t i = 0; i < n; ++i) h = (h ^ buf[i]) * 1099511628211ull;
+        size += n;
+    }
+    std::fclose(f);
+    char key[48];
+    std::snprintf(key, sizeof key, "%016llx-%llu", (unsigned long long) h, (unsigned long long) size);
+    return key;
+}
+
+// The numeric fields of a measurement, in file order.
+static std::vector<double*> measurementFields(PatchMeasurement& m) {
+    std::vector<double*> f = {&m.loudnessDb, &m.sustainPeakDbfs, &m.absPeakDbfs, &m.worstBreathDipDb,
+                              &m.chordLoudnessDb, &m.chordSustainPeakDbfs, &m.chordAbsPeakDbfs,
+                              &m.chordEnergyAdjustDb};
+    for (int i = 0; i < 5; ++i) {
+        f.push_back(&m.noteEarDb[i]);
+        f.push_back(&m.noteSustainPeakDbfs[i]);
+        f.push_back(&m.noteAbsPeakDbfs[i]);
+    }
+    return f;
+}
+
+// One line per measurement, the last one for a key wins. The closing "end"
+// rejects a line cut short by a power loss.
+static std::map<std::string, PatchMeasurement> readMeasurements(const std::string& path) {
+    std::map<std::string, PatchMeasurement> out;
+    FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) return out;
+    char line[1024];
+    while (std::fgets(line, sizeof line, f)) {
+        int version = 0, silent = 0, tried = 0, measured = 0, used = 0;
+        char key[64];
+        if (std::sscanf(line, "%d %63s %d %d %d%n", &version, key, &silent, &tried, &measured, &used) != 5
+            || version != kMeasureVersion) continue;
+        PatchMeasurement m;
+        const char* at = line + used;
+        bool ok = true;
+        for (double* v : measurementFields(m)) {
+            char* end = nullptr;
+            *v = std::strtod(at, &end);
+            if (end == at) { ok = false; break; }
+            at = end;
+        }
+        if (!ok || std::strncmp(at, " end", 4) != 0) continue;
+        m.loaded = true;
+        m.silentConditions = silent;
+        m.chordTried = tried != 0;
+        m.chordMeasured = measured != 0;
+        out[key] = m;
+    }
+    std::fclose(f);
+    return out;
+}
+
+// Appended as soon as a patch is done, so an interrupted run resumes.
+static void appendMeasurement(const std::string& path, const std::string& key, PatchMeasurement m) {
+    if (key.empty()) return;
+    FILE* f = std::fopen(path.c_str(), "a");
+    if (!f) {
+        std::fprintf(stderr, "normalize: cannot write %s\n", path.c_str());
+        return;
+    }
+    std::string line = std::to_string(kMeasureVersion) + " " + key + " " + std::to_string(m.silentConditions)
+                       + (m.chordTried ? " 1" : " 0") + (m.chordMeasured ? " 1" : " 0");
+    for (double* v : measurementFields(m)) {
+        char num[40];
+        std::snprintf(num, sizeof num, " %.4f", *v);
+        line += num;
+    }
+    line += " end\n";
+    std::fwrite(line.data(), 1, line.size(), f);
+    std::fclose(f);
+}
+
+// The levels every patch is matched to.
+struct LevelBaseline {
+    bool found = false;
+    double targetDb = 0.0;    // band loudness a patch is brought to
+    double lowRefDb = 0.0;    // ear loudness low notes are raised to
+    std::string settings;     // host settings the stored measurements were made with
+};
+
+static LevelBaseline readBaseline(const std::string& path) {
+    LevelBaseline b;
+    FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) return b;
+    bool target = false, low = false;
+    char line[512], text[256];
+    while (std::fgets(line, sizeof line, f)) {
+        if (std::sscanf(line, "target %lf", &b.targetDb) == 1) target = true;
+        else if (std::sscanf(line, "low_ref %lf", &b.lowRefDb) == 1) low = true;
+        else if (std::sscanf(line, "settings %255s", text) == 1) b.settings = text;
+    }
+    std::fclose(f);
+    b.found = target && low;
+    return b;
+}
 
 // chordsOnly: measure and write .gains.chord only, leaving .gains untouched
 // (chord levels are then computed against the patch gains already in effect).
@@ -1661,6 +1787,19 @@ static int runNormalize(const HostConfig& cfg, bool chordsOnly, bool checkLow = 
         if (it != synth.getControls().end()) portaTimeCtl = it->second;
     }
     const bool measureChords = cfg.chord_cc >= 0 && !checkLow;
+    const std::string measuredPath = cfg.patch_dir + "/.gains.measured";
+    const std::string baselinePath = cfg.patch_dir + "/.gains.baseline";
+    std::map<std::string, PatchMeasurement> stored;
+    if (!checkLow) stored = readMeasurements(measuredPath);
+    LevelBaseline baseline = readBaseline(baselinePath);
+    char settings[128];
+    std::snprintf(settings, sizeof settings, "os%d,poly%d,glide%d,chordos%d", int(cfg.oversampling),
+                  int(cfg.chord_polyphony), int(cfg.chord_glide), int(cfg.chord_oversampling));
+    if (!checkLow && baseline.found && baseline.settings != settings)
+        std::fprintf(stderr, "normalize: WARNING host settings are %s but stored measurements used %s; "
+                             "delete %s to measure every patch again\n",
+                     settings, baseline.settings.c_str(), measuredPath.c_str());
+    size_t rendered = 0;
     LowShaper shaper(48000);
     float checkGain = 1.0f, checkBoost = 1.0f;
 
@@ -1713,14 +1852,26 @@ static int runNormalize(const HostConfig& cfg, bool chordsOnly, bool checkLow = 
     };
 
     // ---- pass 1: measure every patch at unity gain.
+    // Each patch is rendered in a fork of this still untouched process. The
+    // engine carries oscillator phase and random state from one patch into the
+    // next, which moved plucked patches by up to 2 dB depending on what was
+    // measured before them; a fork gives a file the same reading every time.
+    const size_t measBytes = sizeof(PatchMeasurement) * patches.paths.size();
+    void* shared = mmap(nullptr, measBytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared == MAP_FAILED) {
+        std::fprintf(stderr, "normalize: out of memory\n");
+        return 1;
+    }
+    PatchMeasurement* const forked = static_cast<PatchMeasurement*>(shared);
     std::vector<PatchMeasurement> meas(patches.paths.size());
-    for (size_t i = 0; i < patches.paths.size(); ++i) {
+    auto measure = [&](size_t i, const std::string& key) {
+        const auto known = stored.find(key);
         std::string error;
         juce::File file{juce::String(patches.paths[i])};
         if (!synth.loadFromFile(file, error)) {
             std::fprintf(stderr, "normalize: skip %s (%s) -> 0.00 dB\n",
                          patches.names[i].c_str(), error.c_str());
-            continue;
+            return;
         }
         if (cfg.oversampling >= 0) {
             auto it = synth.getControls().find("oversampling");
@@ -1787,6 +1938,23 @@ static int runNormalize(const HostConfig& cfg, bool chordsOnly, bool checkLow = 
                         0.5 * (std::pow(10.0, meterL.earLoudnessDb() / 10.0)
                                + std::pow(10.0, meterR.earLoudnessDb() / 10.0))));
                 }
+                const size_t row = size_t(ni) * 4;
+                const float loudestBreath = kBreaths[std::max_element(condDb.begin() + row, condDb.begin() + row + 4)
+                                                     - (condDb.begin() + row)];
+                if (macro1) macro1->set(loudestBreath);
+                std::vector<double> attacks;
+                for (int a = 0; a < kAttackRepeats; ++a) {
+                    peakAbs = 0.0;
+                    eng->noteOn(kNotes[ni], 0.79f, 0, 0);
+                    eng->setChannelAftertouch(0, loudestBreath, 0);
+                    renderSec(kSettleSec, false, true);
+                    eng->noteOff(kNotes[ni], 0.0f, 0, 0);
+                    eng->allSoundsOff();
+                    renderSec(0.1f, false, false);
+                    attacks.push_back(peakAbs);
+                }
+                std::sort(attacks.begin(), attacks.end());
+                peakAbs = std::max(peakSustain, attacks[size_t(kAttackPercentile * (kAttackRepeats - 1) + 0.5)]);
                 meas[i].noteSustainPeakDbfs[ni] = 20.0 * std::log10(std::max(peakSustain, toDb));
                 meas[i].noteAbsPeakDbfs[ni] = 20.0 * std::log10(std::max(peakAbs, toDb));
                 patchPeakAbs = std::max(patchPeakAbs, peakAbs);
@@ -1826,7 +1994,10 @@ static int runNormalize(const HostConfig& cfg, bool chordsOnly, bool checkLow = 
 
         // ---- chord-mode grid: the patch as vitalsynth plays it while the EWI
         // has chord mode armed (polyphony raised, glide per chord_glide).
-        if (!measureChords) continue;
+        if (!measureChords) {
+            if (!checkLow && !chordsOnly) appendMeasurement(measuredPath, key, meas[i]);
+            return;
+        }
         if (polyphonyCtl && polyphonyCtl->value() < float(cfg.chord_polyphony))
             polyphonyCtl->set(float(cfg.chord_polyphony));
         if (portaTimeCtl && !cfg.chord_glide) portaTimeCtl->set(-10.0f);
@@ -1902,7 +2073,46 @@ static int runNormalize(const HostConfig& cfg, bool chordsOnly, bool checkLow = 
         meas[i].chordLoudnessDb = chordCells ? chordSum / chordCells : -200.0;
         meas[i].chordAbsPeakDbfs = 20.0 * std::log10(peakAbs > 1e-6 ? peakAbs : 1e-6);
         meas[i].chordSustainPeakDbfs = 20.0 * std::log10(peakSustain > 1e-6 ? peakSustain : 1e-6);
+        meas[i].chordTried = true;
+        if (!chordsOnly) {
+            appendMeasurement(measuredPath, key, meas[i]);
+        } else if (known != stored.end()) {              // new chord fields, same single notes
+            PatchMeasurement m = known->second;
+            m.chordTried = true;
+            m.chordMeasured = meas[i].chordMeasured;
+            m.chordLoudnessDb = meas[i].chordLoudnessDb;
+            m.chordAbsPeakDbfs = meas[i].chordAbsPeakDbfs;
+            m.chordSustainPeakDbfs = meas[i].chordSustainPeakDbfs;
+            m.chordEnergyAdjustDb = meas[i].chordEnergyAdjustDb;
+            appendMeasurement(measuredPath, key, m);
+        }
+    };
+    for (size_t i = 0; i < patches.paths.size(); ++i) {
+        const std::string key = checkLow ? "" : patchContentKey(patches.paths[i]);
+        const auto known = stored.find(key);
+        if (!chordsOnly && known != stored.end() && (known->second.chordTried || !measureChords)) {
+            meas[i] = known->second;
+            continue;
+        }
+        ++rendered;
+        std::fflush(nullptr);
+        const pid_t child = fork();
+        if (child == 0) {
+            measure(i, key);
+            forked[i] = meas[i];
+            std::fflush(nullptr);
+            _exit(0);
+        }
+        int status = 0;
+        if (child < 0 || waitpid(child, &status, 0) != child || status != 0)
+            std::fprintf(stderr, "normalize: measuring %s failed -> 0.00 dB\n", patches.names[i].c_str());
+        else
+            meas[i] = forked[i];
     }
+    munmap(shared, measBytes);
+    if (!checkLow)
+        std::fprintf(stderr, "normalize: measured %zu of %zu patches, the rest were already known\n",
+                     rendered, patches.paths.size());
 
     if (checkLow) {
         std::vector<double> mid;
@@ -1919,7 +2129,8 @@ static int runNormalize(const HostConfig& cfg, bool chordsOnly, bool checkLow = 
         return 0;
     }
 
-    // ---- choose a target every patch can actually reach.
+    // ---- choose a target every patch can actually reach. Only without a
+    // baseline: once chosen, the target stays put.
     // Equal loudness is worthless if the quiet patches have to clip to get
     // there, so the target starts at the bank median and drops toward the
     // least-headroom patch — but by at most kMaxTargetDrop, so one pathological
@@ -1952,8 +2163,9 @@ static int runNormalize(const HostConfig& cfg, bool chordsOnly, bool checkLow = 
         if (reach < median - kMaxTargetDrop) continue;   // unreachable: will be capped
         feasible = std::min(feasible, reach);
     }
-    std::fprintf(stderr, "normalize: target %.2f dB (median %.2f, %zu patches)\n",
-                 feasible, median, loud.size());
+    if (baseline.found) feasible = baseline.targetDb;
+    std::fprintf(stderr, "normalize: target %.2f dB (%s; bank median %.2f, %zu patches)\n",
+                 feasible, baseline.found ? "baseline" : "from this bank", median, loud.size());
 
     // ---- pass 2: emit gains.
     std::string out, chordOut, lowOut;
@@ -1966,8 +2178,8 @@ static int runNormalize(const HostConfig& cfg, bool chordsOnly, bool checkLow = 
     // plays quiet at the bottom. Reference: what the bank sounds like, to the
     // ear, in the middle of the keyboard. Each low note is raised to it, never
     // cut, as far as that note's own peaks allow.
-    double earRef = -200.0;
-    if (!chordsOnly) {
+    double earRef = baseline.found ? baseline.lowRefDb : -200.0;
+    if (!chordsOnly && !baseline.found) {
         std::vector<double> mid;
         for (size_t i = 0; i < meas.size(); ++i)
             if (meas[i].loaded && meas[i].noteEarDb[2] > -150.0)
@@ -1975,6 +2187,14 @@ static int runNormalize(const HostConfig& cfg, bool chordsOnly, bool checkLow = 
         if (!mid.empty()) {
             std::sort(mid.begin(), mid.end());
             earRef = mid[mid.size() / 2];
+            if (FILE* g = std::fopen(baselinePath.c_str(), "w")) {
+                std::fprintf(g, "# Levels every patch is matched to. Delete this file to choose new ones from the bank.\n"
+                                "target %.4f\nlow_ref %.4f\nsettings %s\n", feasible, earRef, settings);
+                std::fclose(g);
+                std::fprintf(stderr, "normalize: wrote %s\n", baselinePath.c_str());
+            } else {
+                std::fprintf(stderr, "normalize: cannot write %s\n", baselinePath.c_str());
+            }
         }
     }
     auto emitLow = [&](size_t i) {
