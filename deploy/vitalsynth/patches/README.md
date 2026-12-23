@@ -34,7 +34,8 @@ same renaming).
 
 Bass patches, trombone, bari sax, bass clarinet, bassoon and cello sound an
 octave (or two) below the fingering; the G-funk whistle sounds an octave above.
-Keys, mallets and plucked sounds retrigger on every note instead of slurring.
+Plucked and mallet sounds strike when you tongue and glide when you slur; Scat Doo
+says a new syllable on every note.
 
 ## Fixed slots
 
