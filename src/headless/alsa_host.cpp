@@ -5,8 +5,9 @@
 //                                                          HeadlessSynth (vital::SoundEngine)
 //                                                          -> ALSA hw (S16 + TPDF dither)
 //
-// Patches: real .vital files in patch_dir, sorted by name. MIDI Program
-// Change selects; loading runs on a worker thread (wavetable rendering takes
+// Patches: real .vital files in patch_dir, ordered by their leading slot
+// number ("29-name.vital"), then by name. MIDI Program Change selects, so the
+// first 128 are reachable; loading runs on a worker thread (wavetable rendering takes
 // hundreds of ms) while the RT thread emits silence via tryEnter().
 // Breath CC drives macro_control_1 through a cached vital::Value* (RT-safe).
 #include "JuceHeader.h"
@@ -251,6 +252,29 @@ static bool chordFileHas(const std::string& path, const std::string& name) {
     return found;
 }
 
+// Leading decimal number of a patch file name ("29-brecker.vital" -> 29), or
+// -1 when it does not start with a digit. Capped so a very long digit run
+// cannot overflow.
+static long patchSlotNumber(const std::string& name) {
+    if (name.empty() || name[0] < '0' || name[0] > '9') return -1;
+    long n = 0;
+    for (size_t i = 0; i < name.size() && name[i] >= '0' && name[i] <= '9'; ++i) {
+        n = n * 10 + (name[i] - '0');
+        if (n > 1000000) break;
+    }
+    return n;
+}
+
+static bool patchFileLess(const std::string& a, const std::string& b) {
+    const long na = patchSlotNumber(a), nb = patchSlotNumber(b);
+    if (na != nb) {
+        if (na < 0) return false;          // unnumbered after numbered
+        if (nb < 0) return true;
+        return na < nb;
+    }
+    return a < b;                          // "01-x" before "1-x", and ties by name
+}
+
 static PatchList scanPatches(const std::string& dir) {
     PatchList out;
     std::vector<std::string> files;
@@ -262,13 +286,21 @@ static PatchList scanPatches(const std::string& dir) {
         }
         closedir(d);
     }
-    std::sort(files.begin(), files.end());
+    // Order by the leading slot number, then by name. A plain string sort
+    // puts "100-foo" between "10-foo" and "11-foo", which scrambles Program
+    // Change numbering as soon as the bank grows past 99 patches; files with
+    // no leading number sort after the numbered ones, alphabetically.
+    std::sort(files.begin(), files.end(), patchFileLess);
     for (const auto& f : files) {
         out.paths.push_back(dir + "/" + f);
         out.names.push_back(f.substr(0, f.size() - 6));
         out.gains.push_back(1.0f);
         out.chordGains.push_back(-1.0f);
     }
+    if (out.paths.size() > 128)
+        std::fprintf(stderr, "patches: %zu files in %s, but Program Change reaches only the "
+                             "first 128 (the rest need patch_cc to step to)\n",
+                     out.paths.size(), dir.c_str());
     // Apply loudness-normalization gains written by --normalize (name dB pairs),
     // then user taste adjustments from trims.txt (same format, added on top).
     auto applyDbFile = [&](const std::string& path, float limit) {

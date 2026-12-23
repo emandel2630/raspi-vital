@@ -18,8 +18,8 @@ list() {
     grep -vE '^[[:space:]]*(#|$)' "$TRIMS" 2>/dev/null | sed 's/^/   /' || true
     echo
     echo "patch bank:"
-    for f in "$DIR"/*.vital; do
-        [ -e "$f" ] || continue
+    # slot order, not shell glob order (which files 100-... between 10- and 11-)
+    ls "$DIR" 2>/dev/null | grep '\.vital$' | sort -n | while IFS= read -r f; do
         n=$(basename "$f" .vital)
         g=$(sed -n "s/^$n \(.*\)/\1/p" "$DIR/.gains" 2>/dev/null)
         t=$(grep -vE '^[[:space:]]*#' "$TRIMS" 2>/dev/null | sed -n "s/^$n \(.*\)/\1/p")
@@ -30,7 +30,13 @@ list() {
 [ $# -ge 1 ] || { list; exit 0; }
 
 sel=$1
-name=$(basename "$(ls "$DIR"/${sel}*.vital 2>/dev/null | head -1)" .vital)
+# A bare number means that slot exactly: "10" must not pick 100-..., and "3"
+# finds 03-... . Anything else is a name prefix, as before.
+case $sel in
+    ''|*[!0-9]*) match=$(ls "$DIR"/"$sel"*.vital 2>/dev/null | head -1) ;;
+    *) match=$(ls "$DIR"/"$(printf '%02d' "$((10#$sel))")"-*.vital "$DIR"/"$((10#$sel))"-*.vital 2>/dev/null | head -1) ;;
+esac
+name=$(basename "${match:-}" .vital)
 [ -n "$name" ] || { echo "no patch matching '$sel' in $DIR" >&2; exit 1; }
 
 [ $# -ge 2 ] || { echo "usage: ${0##*/} <patch> <dB|none>" >&2; exit 2; }
